@@ -14,6 +14,8 @@
   6. v2 超时（slow）-> 回落旧版并计失败
   7. 超额查询（21 笔并发）-> 仅 20 笔派新版，第 21 笔直接旧版，无需等待
   8. 旧轮迟到结果不计入新轮
+  9. 旧版回源调度：直走/回落两类合计 4 笔在途、8 笔排队；回落排队满 1s 或队满 -> 503，
+     503 笔按开查时的轮次登记一次新版失败
 """
 from __future__ import annotations
 
@@ -99,13 +101,34 @@ async def reset_sim(client: httpx.AsyncClient) -> None:
     await client.post(V2_URL + "/control/reset")
 
 
+async def set_v1_sim(client: httpx.AsyncClient, **kw) -> None:
+    r = await client.post(V1_URL + "/control/simulate", json=kw)
+    r.raise_for_status()
+
+
+async def reset_v1_sim(client: httpx.AsyncClient) -> None:
+    await client.post(V1_URL + "/control/reset")
+
+
+async def track_raw(client: httpx.AsyncClient, tn: str) -> tuple[int, dict]:
+    """查件但不假设 200：返回 (status_code, body)，供 503 场景使用。"""
+    r = await client.get(GW_URL + "/track", params={"tracking_no": tn})
+    try:
+        body = r.json()
+    except ValueError:
+        body = {"raw": r.text}
+    return r.status_code, body
+
+
 async def main() -> int:
     procs = [
         spawn("services.v1.app:app", PORT_V1),
         spawn("services.v2.app:app", PORT_V2),
     ]
     env = dict(os.environ, PYTHONPATH=ROOT,
-               V1_BASE=V1_URL, V2_BASE=V2_URL, GATEWAY_V2_TIMEOUT="2.0")
+               V1_BASE=V1_URL, V2_BASE=V2_URL, GATEWAY_V2_TIMEOUT="2.0",
+               V1_MAX_INFLIGHT="4", V1_QUEUE_MAX="8", V1_QUEUE_WAIT_TIMEOUT="1.0",
+               V1_FALLBACK_RESERVE="2", V1_FALLBACK_BURST="3")
     gw_log = open(f"/tmp/e2e_{PORT_GW}.log", "ab")
     procs.append(subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "gateway.app:app",
@@ -254,11 +277,150 @@ async def main() -> int:
                   str([e["message"] for e in stale_events]))
             await reset_sim(client)
 
+            # ---- 场景 9：回落排队到期 -> 503，仍算一次新版失败 ----
+            print("[场景9] 旧版变慢：13 笔回落并发，4 在途、8 排队 1s 到期、1 队满 503")
+            await client.post(GW_URL + "/api/trial/stop")
+            await reset_sim(client)
+            await reset_v1_sim(client)
+            s = (await client.post(GW_URL + "/api/trial/start")).json()
+            rid6 = s["round_id"]
+            await set_v1_sim(client, mode="slow", delay=1.5)
+            await set_sim(client, mode="error")
+            t0 = time.monotonic()
+            batch = await asyncio.gather(*[
+                track_raw(client, f"FB-{rid6}-{i}") for i in range(13)
+            ])
+            dt = time.monotonic() - t0
+            codes = [c for c, _ in batch]
+            ok_fb = [b for c, b in batch if c == 200]
+            rejected = [b for c, b in batch if c == 503]
+            full = [b for b in rejected if b["reason"] == "queue_full"]
+            timed_out = [b for b in rejected if b["reason"] == "queue_wait_timeout"]
+            check("4 笔回落拿到名额由 v1 答复",
+                  len(ok_fb) == 4 and all(b["answered_by"] == "v1" for b in ok_fb),
+                  f"200={len(ok_fb)}")
+            check("8 笔排队 1s 到期收到 503",
+                  len(timed_out) == 8
+                  and all(b["reason"] == "queue_wait_timeout" for b in timed_out),
+                  f"timeout={len(timed_out)}")
+            check("第 13 笔队满立即 503",
+                  len(full) == 1 and full[0]["elapsed_ms"] < 300,
+                  f"full={len(full)} {[b['elapsed_ms'] for b in full]}")
+            check("503 答复带排队耗时 ≈1s",
+                  all(950 <= b.get("queue_wait_ms", 0) <= 1300 for b in timed_out),
+                  str([b.get("queue_wait_ms") for b in timed_out]))
+            check("整批结束用时约 1.5s（在途 v1 延迟）", 1400 <= dt * 1000 <= 2200,
+                  f"{int(dt * 1000)}ms")
+            await reset_sim(client)
+            await reset_v1_sim(client)
+            snap = await status(client)
+            reqs = [q for q in snap["recent_queries"]
+                    if q["tracking_no"].startswith(f"FB-{rid6}-")]
+            check("13 笔全部登记在开查轮次 rid6",
+                  all(q["round_id"] == rid6 for q in reqs) and len(reqs) == 13,
+                  f"{len(reqs)} 笔")
+            check("9 笔 503 在查询表里标记 rejected_503",
+                  sum(1 for q in reqs if q["outcome"] == "rejected_503") == 9,
+                  str({q["outcome"] for q in reqs}))
+            reject_reqs = [q for q in reqs if q["outcome"] == "rejected_503"]
+            check("503 笔带原因（8 超时 + 1 队满）",
+                  sum(1 for q in reject_reqs if "queue_wait_timeout->503" in q["detail"]) == 8
+                  and sum(1 for q in reject_reqs if "queue_full->503" in q["detail"]) == 1,
+                  str([q["detail"] for q in reject_reqs][:2]))
+            check("503 笔排队类别=fallback，且仍记为回落（计失败）",
+                  all(q["queue_kind"] == "fallback" and q["fallback"]
+                      for q in reject_reqs))
+            check("试跑因 2 次失败已停止（503 失败参与计数）",
+                  snap["mode"] == "stopped", snap["mode"])
+            await client.post(GW_URL + "/api/trial/stop")
+
+            # ---- 场景 9b：直走也走同一套调度，预留名额不被直走占用 ----
+            print("[场景9b] 停止态旧版变慢：直走 12 笔并发 -> 2 在途、8 排队、2 队满 503")
+            await reset_v1_sim(client)
+            await set_v1_sim(client, mode="slow", delay=1.5)
+            await asyncio.sleep(0.1)
+            t0 = time.monotonic()
+            before = (await status(client))["v1_scheduler"]["counters"]
+            batch = await asyncio.gather(*[
+                track_raw(client, f"DIR-{i}") for i in range(12)
+            ])
+            dt = time.monotonic() - t0
+            ok_dir = [(c, b) for c, b in batch if c == 200]
+            rejected = [b for c, b in batch if c == 503]
+            check("直走仅 2 笔占用非预留的在途名额",
+                  len(ok_dir) == 2 and all(b["queue_kind"] == "direct" for _, b in ok_dir),
+                  f"200={len(ok_dir)}")
+            full = [b for b in rejected if b["reason"] == "queue_full"]
+            timeout = [b for b in rejected if b["reason"] == "queue_wait_timeout"]
+            check("8 笔排队 1s 到期 503（queue_wait_timeout）",
+                  len(timeout) == 8, f"{len(timeout)}")
+            check("2 笔队满立即 503（queue_full）",
+                  len(full) == 2 and all(b["elapsed_ms"] < 300 for b in full),
+                  f"{len(full)} {[b['elapsed_ms'] for b in full]}")
+            check("直走整批约 1.5s 结束", 1400 <= dt * 1000 <= 2200, f"{int(dt * 1000)}ms")
+            await reset_v1_sim(client)
+            snap = await status(client)
+            q = snap["v1_scheduler"]
+            check("队列/在途上限为 4/8、直走上限 2",
+                  q["max_inflight"] == 4 and q["queue_max"] == 8
+                  and q["direct_max_inflight"] == 2,
+                  str({k: q[k] for k in ("max_inflight", "queue_max", "direct_max_inflight")}))
+            check("调度计数记录了队满与超时拒绝",
+                  q["counters"]["rejected_queue_full"] - before["rejected_queue_full"] == 2
+                  and q["counters"]["rejected_queue_timeout"] - before["rejected_queue_timeout"] == 8,
+                  f"before={before} after={q['counters']}")
+
+            # ---- 场景 10：在途回落排队跨轮，503 仍归属开查时的轮次 ----
+            print("[场景10] 回落排队期间停止+重开，503 仍归属开查轮次")
+            await reset_sim(client)
+            await reset_v1_sim(client)
+            s = (await client.post(GW_URL + "/api/trial/start")).json()
+            rid7 = s["round_id"]
+            # v2 慢 3s（> 网关 2s 超时）触发回落；旧版慢 1.5s 让回落排队 1s 到期
+            await set_sim(client, mode="slow", delay=3.0)
+            await set_v1_sim(client, mode="slow", delay=1.5)
+            inflight = [
+                asyncio.create_task(track_raw(client, f"XROUND-{rid7}-{i}"))
+                for i in range(6)
+            ]
+            # 等 v2 侧约 2s 超时、回落请求开始排队后再停止并重开新轮
+            await asyncio.sleep(2.25)
+            await client.post(GW_URL + "/api/trial/stop")
+            s = (await client.post(GW_URL + "/api/trial/start")).json()
+            rid8 = s["round_id"]
+            check("重开后轮次递增", rid8 == rid7 + 1, f"{rid7} -> {rid8}")
+            outcomes = await asyncio.gather(*inflight)
+            await reset_sim(client)
+            await reset_v1_sim(client)
+            check("所有在途请求携带开查时轮次 rid7",
+                  all(b.get("round_id") == rid7 for _, b in outcomes),
+                  str([b.get("round_id") for _, b in outcomes]))
+            got_503 = [(c, b) for c, b in outcomes if c == 503]
+            check("旧轮在途请求出现回落排队 503", len(got_503) >= 1,
+                  f"503={len(got_503)}/6")
+            check("503 答复体里 round_id 也为开查轮次",
+                  all(b.get("round_id") == rid7 for _, b in got_503),
+                  str([b.get("round_id") for _, b in got_503]))
+            snap = await status(client)
+            check("新轮失败计数为 0（旧轮 503 只记为陈旧结果）",
+                  snap["round"]["failures"] == 0, str(snap["round"]["failures"]))
+            stale = [q for q in snap["recent_queries"]
+                     if q["round_id"] == rid7
+                     and q["tracking_no"].startswith(f"XROUND-{rid7}-")]
+            check("旧轮结果（含 503）均标记 stale_round_ignored",
+                  len(stale) == 6 and all("stale_round_ignored" in q["detail"] for q in stale),
+                  str([(q["outcome"], q["detail"][:40]) for q in stale]))
+            await client.post(GW_URL + "/api/trial/stop")
+
             # ---- 控制台静态页可访问 ----
             print("[附加] 值班员页面与静态资源")
             r = await client.get(GW_URL + "/")
             check("控制台首页 200", r.status_code == 200)
             check("首页为 HTML", "text/html" in r.headers.get("content-type", ""))
+            snap = await status(client)
+            check("状态接口带旧版调度快照",
+                  "v1_scheduler" in snap and snap["v1_scheduler"]["max_inflight"] == 4,
+                  str(snap.get("v1_scheduler", {}).get("max_inflight")))
 
         print("\n== 全部断言通过 ==")
         return 0

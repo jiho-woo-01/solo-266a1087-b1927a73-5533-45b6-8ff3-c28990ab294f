@@ -3,6 +3,8 @@
 规则（与需求逐条对应）：
 1. 每轮试跑最多把 TRIAL_QUOTA(=20) 笔查询交给新版，超额的直接走旧版，无需等待试跑结束。
 2. 新版答复成功 -> 用新版答复；新版报错或超时 -> 回落旧版答复，该笔仍计一次失败。
+   回落旧版需经旧版调度器取名额：队列满或排队满 1s 返回 503 并结束这笔查件，
+   该笔仍登记一次新版失败，记录归属**开查时的轮次**。
 3. 累计 FAILURE_LIMIT(=2) 次失败 -> 立即停止分流（回落全量旧版，未完成的在途请求不影响新轮）。
 4. 收齐 20 笔试跑结果且失败不足 2 次 -> 全量切换到新版。
 5. 停止后可马上重开；旧轮迟到的结果不计入新轮（round_id 校验）。
@@ -20,6 +22,7 @@ from typing import Any, Deque, Optional
 TRIAL_QUOTA = 20
 FAILURE_LIMIT = 2
 LOG_LIMIT = 200
+SERVICE_ERROR = 503          # 回落排队超时/队满时客户端拿到的 HTTP 状态
 
 
 class Mode(str, Enum):
@@ -46,14 +49,17 @@ class Round:
 class QueryRecord:
     seq: int
     tracking_no: str
-    round_id: Optional[int]
+    round_id: Optional[int]   # 开查时（reserve 时刻）的轮次
     target: str                  # 实际首选版本 v1/v2
-    answered_by: str             # 最终答复版本 v1/v2
-    fallback: bool               # 是否发生 v2->v1 回落
-    outcome: str                 # success / fallback / old_direct
+    answered_by: str             # 最终答复版本 v1/v2，503 时为 "-"
+    fallback: bool               # 是否发生 v2->v1 回落（含回落排队被 503 的情况）
+    outcome: str                 # success / fallback / old_direct / rejected_503
     http_status: int
     elapsed_ms: int
     detail: str
+    queue_kind: Optional[str] = None   # 旧版回源排队类别：direct / fallback / None
+    queue_wait_ms: int = 0              # 在旧版调度器中的排队时长
+    started_round_id: Optional[int] = None  # 开查时（reserve）的轮次
     at: float = field(default_factory=time.time)
 
 
@@ -150,8 +156,16 @@ class GrayState:
         http_status: int,
         elapsed_ms: int,
         detail: str,
+        queue_kind: Optional[str] = None,
+        queue_wait_ms: int = 0,
+        started_round_id: Optional[int] = None,
     ) -> None:
-        """登记一笔查询结果；同时推进状态机。"""
+        """登记一笔查询结果；同时推进状态机。
+
+        ``round_id`` 是**开查时** reserve 得到的轮次；503 结束的请求也按此归属。
+        """
+        if started_round_id is None:
+            started_round_id = round_id
         async with self._lock:
             r = self.round
             current_id = r.round_id if r else None
@@ -159,11 +173,12 @@ class GrayState:
                 r is not None and round_id != r.round_id
             )
 
-            outcome = (
-                "old_direct"
-                if target == "v1" and answered_by == "v1" and not fallback
-                else ("fallback" if fallback else "success")
-            )
+            if http_status == SERVICE_ERROR:
+                outcome = "rejected_503"
+            elif target == "v1" and answered_by == "v1" and not fallback:
+                outcome = "old_direct"
+            else:
+                outcome = "fallback" if fallback else "success"
             rec = QueryRecord(
                 seq=next(self._record_seq),
                 tracking_no=tracking_no,
@@ -175,6 +190,9 @@ class GrayState:
                 http_status=http_status,
                 elapsed_ms=elapsed_ms,
                 detail=("stale_round_ignored " if stale else "") + detail,
+                queue_kind=queue_kind,
+                queue_wait_ms=queue_wait_ms,
+                started_round_id=started_round_id,
             )
             self.records.appendleft(rec)
 
@@ -187,7 +205,8 @@ class GrayState:
                 )
                 return
 
-            # 只有试跑中、且这笔确实派给了新版，才参与试跑计数
+            # 只有试跑中、且这笔确实派给了新版（或试跑请求回落排队被 503），
+            # 才参与试跑计数。直接走旧版的请求不参与。
             if r is None or r.mode != Mode.TRIAL_RUNNING or target != "v2":
                 return
 

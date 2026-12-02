@@ -14,11 +14,12 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .state import state
+from .scheduler import V1QueueRejected, scheduler
+from .state import SERVICE_ERROR, state
 
 V1_BASE = os.getenv("V1_BASE", "http://v1:8000")
 V2_BASE = os.getenv("V2_BASE", "http://v2:8000")
@@ -49,31 +50,75 @@ class SimConfig(BaseModel):
     error_rate: float = Field(default=1.0, ge=0.0, le=1.0)
 
 
+class V1SimConfig(BaseModel):
+    mode: str = Field(default="normal", pattern="^(normal|slow)$")
+    delay: float = Field(default=0.0, ge=0.0, le=60.0)
+
+
 async def _call_service(client: httpx.AsyncClient, base: str, tracking_no: str) -> dict:
     resp = await client.get(f"{base}/track", params={"tracking_no": tracking_no})
     resp.raise_for_status()
     return resp.json()
 
 
+def _queue_rejection(tracking_no: str, exc: V1QueueRejected, queued_ms: int) -> dict:
+    """回落排队被拒时的 503 答复体：带原因和排队耗时，便于控制台逐笔展示。"""
+    return {
+        "tracking_no": tracking_no,
+        "answered_by": "-",
+        "fallback": True,
+        "error": "v1_capacity_rejected",
+        "reason": exc.reason,          # queue_full / queue_wait_timeout
+        "queue_wait_ms": exc.wait_ms,
+        "elapsed_ms": queued_ms,
+        "detail": f"fallback_{exc.reason}->503",
+    }
+
+
 @app.get("/health")
 async def health() -> dict:
-    return {"status": "ok", "service": "gateway", "v2_timeout_s": V2_TIMEOUT}
+    return {
+        "status": "ok",
+        "service": "gateway",
+        "v2_timeout_s": V2_TIMEOUT,
+        "v1_scheduler": scheduler.snapshot(),
+    }
 
 
 @app.get("/track")
-async def track(tracking_no: str = Query(..., description="包裹单号")) -> dict[str, Any]:
-    """统一查件入口。答复中带 answered_by 标明实际答复版本。"""
+async def track(tracking_no: str = Query(..., description="包裹单号")):
+    """统一查件入口。答复中带 answered_by 标明实际答复版本。
+
+    旧版回源统一经 ``scheduler`` 取名额；两类请求合计在途/排队有上限，
+    回落排队满 1s 或队列满返回 503，并登记一次新版失败（归属开查时的轮次）。
+    """
     started = time.perf_counter()
     round_id, target = await state.reserve()
 
     if target == "v1":
         try:
+            ticket = await scheduler.acquire("direct", tracking_no, round_id)
+        except V1QueueRejected as exc:
+            elapsed = int((time.perf_counter() - started) * 1000)
+            await state.record_outcome(
+                round_id, tracking_no, "v1", "-", False, SERVICE_ERROR, elapsed,
+                f"direct_{exc.reason}->503",
+                queue_kind="direct", queue_wait_ms=exc.wait_ms,
+            )
+            return JSONResponse(
+                status_code=SERVICE_ERROR,
+                content=_queue_rejection(tracking_no, exc, elapsed),
+            )
+        try:
             payload = await _call_service(app.state.default_client, V1_BASE, tracking_no)
         except httpx.HTTPError as exc:  # 旧版本身不可用属于基础设施故障，直接 502
             raise HTTPException(status_code=502, detail=f"v1 service error: {exc}") from exc
+        finally:
+            await scheduler.release(ticket.kind)
         elapsed = int((time.perf_counter() - started) * 1000)
         await state.record_outcome(
-            round_id, tracking_no, "v1", "v1", False, 200, elapsed, "direct_v1"
+            round_id, tracking_no, "v1", "v1", False, 200, elapsed, "direct_v1",
+            queue_kind="direct", queue_wait_ms=ticket.queue_wait_ms,
         )
         return {
             "tracking_no": tracking_no,
@@ -81,6 +126,8 @@ async def track(tracking_no: str = Query(..., description="包裹单号")) -> di
             "target": "v1",
             "answered_by": "v1",
             "fallback": False,
+            "queue_kind": "direct",
+            "queue_wait_ms": ticket.queue_wait_ms,
             "elapsed_ms": elapsed,
             "data": payload,
         }
@@ -90,29 +137,52 @@ async def track(tracking_no: str = Query(..., description="包裹单号")) -> di
     fallback = False
     detail = "v2_ok"
     http_status = 200
+    extra: dict[str, Any] = {}
+    payload: dict | None = None
+    answered_by = "v2"
     try:
         payload = await _call_service(v2_client, V2_BASE, tracking_no)
         answered_by = "v2"
     except httpx.TimeoutException:
         fallback = True
         detail = f"v2_timeout(>{V2_TIMEOUT}s)->fallback_v1"
-        payload = await _fallback_v1(app.state.default_client, tracking_no)
-        answered_by = "v1"
-        http_status = 200  # 客户端仍拿到成功答复，只是来自旧版
+        payload, answered_by, http_status, extra = await _fallback_v1(
+            tracking_no, round_id, started
+        )
     except httpx.HTTPStatusError as exc:
         fallback = True
         detail = f"v2_http_{exc.response.status_code}->fallback_v1"
-        payload = await _fallback_v1(app.state.default_client, tracking_no)
-        answered_by = "v1"
+        payload, answered_by, http_status, extra = await _fallback_v1(
+            tracking_no, round_id, started
+        )
     except httpx.HTTPError as exc:
         fallback = True
         detail = f"v2_error:{type(exc).__name__}->fallback_v1"
-        payload = await _fallback_v1(app.state.default_client, tracking_no)
-        answered_by = "v1"
+        payload, answered_by, http_status, extra = await _fallback_v1(
+            tracking_no, round_id, started
+        )
 
     elapsed = int((time.perf_counter() - started) * 1000)
+    if http_status == SERVICE_ERROR:
+        # 回落排队拿到 503：结束这笔查件，但仍按开查时的轮次登记一次新版失败
+        detail = extra.pop("detail")
+        await state.record_outcome(
+            round_id, tracking_no, "v2", "-", True, http_status, elapsed, detail,
+            queue_kind="fallback", queue_wait_ms=extra["queue_wait_ms"],
+            started_round_id=round_id,
+        )
+        return JSONResponse(status_code=SERVICE_ERROR, content={
+            "tracking_no": tracking_no,
+            "round_id": round_id,
+            "target": "v2",
+            **extra,
+            "elapsed_ms": elapsed,
+        })
+
     await state.record_outcome(
-        round_id, tracking_no, "v2", answered_by, fallback, http_status, elapsed, detail
+        round_id, tracking_no, "v2", answered_by, fallback, http_status, elapsed, detail,
+        queue_kind="fallback" if fallback else None,
+        queue_wait_ms=extra.get("queue_wait_ms", 0),
     )
     return {
         "tracking_no": tracking_no,
@@ -120,16 +190,40 @@ async def track(tracking_no: str = Query(..., description="包裹单号")) -> di
         "target": "v2",
         "answered_by": answered_by,
         "fallback": fallback,
+        "queue_kind": "fallback" if fallback else None,
+        "queue_wait_ms": extra.get("queue_wait_ms", 0),
         "elapsed_ms": elapsed,
         "data": payload,
     }
 
 
-async def _fallback_v1(client: httpx.AsyncClient, tracking_no: str) -> dict:
+async def _fallback_v1(
+    tracking_no: str, round_id: int | None, started: float
+) -> tuple[dict | None, str, int, dict]:
+    """回落旧版：先排队取回源名额，再调用 v1。
+
+    返回 (payload, answered_by, http_status, extra)；
+    排队被拒时 payload 为 None、http_status 为 503，extra 里带 503 原因与排队耗时。
+    """
     try:
-        return await _call_service(client, V1_BASE, tracking_no)
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"fallback v1 also failed: {exc}") from exc
+        ticket = await scheduler.acquire("fallback", tracking_no, round_id)
+    except V1QueueRejected as exc:
+        return None, "-", SERVICE_ERROR, {
+            "error": "v1_capacity_rejected",
+            "reason": exc.reason,
+            "queue_wait_ms": exc.wait_ms,
+            "detail": f"fallback_{exc.reason}->503",
+        }
+    try:
+        try:
+            payload = await _call_service(app.state.default_client, V1_BASE, tracking_no)
+        except httpx.HTTPError as exc:
+            raise HTTPException(
+                status_code=502, detail=f"fallback v1 also failed: {exc}"
+            ) from exc
+        return payload, "v1", 200, {"queue_wait_ms": ticket.queue_wait_ms}
+    finally:
+        await scheduler.release(ticket.kind)
 
 
 # ---------------- 灰度控制 ----------------
@@ -137,6 +231,7 @@ async def _fallback_v1(client: httpx.AsyncClient, tracking_no: str) -> dict:
 async def get_status() -> dict:
     snap = state.snapshot()
     snap["v2_timeout_s"] = V2_TIMEOUT
+    snap["v1_scheduler"] = scheduler.snapshot()
     return snap
 
 
@@ -172,6 +267,30 @@ async def set_simulate(cfg: SimConfig) -> dict:
     resp = await app.state.default_client.post(
         f"{V2_BASE}/control/simulate", json=cfg.model_dump()
     )
+    resp.raise_for_status()
+    return resp.json()
+
+
+# ---------------- 旧版（回源）故障注入 ----------------
+@app.get("/api/v1/simulate")
+async def get_v1_simulate() -> dict:
+    resp = await app.state.default_client.get(f"{V1_BASE}/control/simulate")
+    resp.raise_for_status()
+    return resp.json()
+
+
+@app.post("/api/v1/simulate")
+async def set_v1_simulate(cfg: V1SimConfig) -> dict:
+    resp = await app.state.default_client.post(
+        f"{V1_BASE}/control/simulate", json=cfg.model_dump()
+    )
+    resp.raise_for_status()
+    return resp.json()
+
+
+@app.post("/api/v1/simulate/reset")
+async def reset_v1_simulate() -> dict:
+    resp = await app.state.default_client.post(f"{V1_BASE}/control/reset")
     resp.raise_for_status()
     return resp.json()
 

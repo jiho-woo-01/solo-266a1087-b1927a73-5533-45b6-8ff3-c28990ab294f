@@ -31,6 +31,12 @@ services:
       V1_BASE: http://v1:8000
       V2_BASE: http://v2:8000
       GATEWAY_V2_TIMEOUT: "2.0"
+      # 旧版回源调度：两类合计 4 在途 / 8 排队，为回落预留 2 个在途名额
+      V1_MAX_INFLIGHT: "4"
+      V1_QUEUE_MAX: "8"
+      V1_FALLBACK_RESERVE: "2"
+      V1_QUEUE_WAIT_TIMEOUT: "1.0"
+      V1_FALLBACK_BURST: "3"
     ports:
       - "8000:8000"
     depends_on:
